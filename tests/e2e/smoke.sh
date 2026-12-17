@@ -4,39 +4,15 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 
-BIN=""
-for candidate in \
-  "$ROOT/target/release/shy-notes" \
-  "$CARGO_TARGET_DIR/release/shy-notes" \
-  "$ROOT/src-tauri/target/release/shy-notes"
-do
-  if [[ -x "$candidate" ]]; then
-    BIN="$candidate"
-    break
-  fi
-done
-
-# Also accept macOS app bundle executable.
-APP_EXEC="$ROOT/target/release/bundle/macos/shy-notes.app/Contents/MacOS/shy-notes"
-if [[ -z "$BIN" && -x "$APP_EXEC" ]]; then
-  BIN="$APP_EXEC"
-fi
-
-# Sandbox / alternate target dir used by Cursor agents.
-if [[ -z "$BIN" ]]; then
-  while IFS= read -r path; do
-    BIN="$path"
-    break
-  done < <(find /var/folders -path '*cargo-target/release/shy-notes' -type f -perm -111 2>/dev/null | head -1)
-fi
-
-if [[ -z "$BIN" || ! -x "$BIN" ]]; then
-  echo "Building release binary for smoke test..."
-  cargo build -p shy-notes --release
-  BIN="$ROOT/target/release/shy-notes"
-  if [[ ! -x "$BIN" && -n "${CARGO_TARGET_DIR:-}" && -x "$CARGO_TARGET_DIR/release/shy-notes" ]]; then
-    BIN="$CARGO_TARGET_DIR/release/shy-notes"
-  fi
+# Always (re)build: an old binary lying around would make the smoke test meaningless.
+# Incremental, so cheap when nothing changed. Needs `pnpm build` first (dist/ is embedded).
+echo "Building release binary for smoke test..."
+cargo build -p shy-notes --release
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+BIN="$TARGET_DIR/release/shy-notes"
+if [[ ! -x "$BIN" ]]; then
+  echo "ERROR: release binary not found at $BIN" >&2
+  exit 1
 fi
 
 echo "Smoke launching: $BIN"

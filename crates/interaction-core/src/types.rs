@@ -15,6 +15,23 @@ pub struct MonitorInfo {
     pub w: f64,
     pub h: f64,
     pub scale: f64,
+    /// Usable area (x, y, w, h) without menu bar / Dock / taskbar. `None` = whole monitor.
+    pub work: Option<(f64, f64, f64, f64)>,
+}
+
+impl MonitorInfo {
+    /// Usable rectangle (x, y, w, h), falling back to the full monitor.
+    pub fn work_rect(&self) -> (f64, f64, f64, f64) {
+        self.work.unwrap_or((self.x, self.y, self.w, self.h))
+    }
+
+    pub fn contains_point(&self, px: f64, py: f64) -> bool {
+        px >= self.x && py >= self.y && px < self.x + self.w && py < self.y + self.h
+    }
+
+    pub fn center(&self) -> (f64, f64) {
+        (self.x + self.w * 0.5, self.y + self.h * 0.5)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -31,6 +48,7 @@ impl DesktopLayout {
             w: 1920.0,
             h: 1080.0,
             scale: 1.0,
+            work: None,
         })
     }
 

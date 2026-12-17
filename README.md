@@ -42,8 +42,10 @@ SHY_NOTES_DEBUG=1 pnpm tauri dev
 Local checks:
 
 ```bash
-./scripts/ci-local.sh
+pnpm check            # same as ./scripts/ci-local.sh
 ```
+
+(Not `pnpm ci`: since pnpm 12 that is a built-in clean install and never runs the script.)
 
 This runs unit tests, e2e cursor-session replays (`crates/interaction-core/tests/e2e_replay.rs`), frontend build, and a short binary smoke launch (`tests/e2e/smoke.sh`). Full GUI feel-testing (Accessibility + real mouse) remains manual.
 

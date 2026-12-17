@@ -70,13 +70,35 @@ fn trim_stale_debug_log() {
     }
 }
 
-struct VisibilityMenus {
-    tray: MenuItem<tauri::Wry>,
-    app: MenuItem<tauri::Wry>,
+/// Native menu items whose label tracks app state.
+struct NativeMenus {
+    visibility_tray: MenuItem<tauri::Wry>,
+    visibility_app: MenuItem<tauri::Wry>,
+    pin_tray: MenuItem<tauri::Wry>,
+    pin_app: MenuItem<tauri::Wry>,
 }
 
 /// Filled during setup once native menus exist.
-type MenuHandle = Arc<Mutex<Option<VisibilityMenus>>>;
+type MenuHandle = Arc<Mutex<Option<NativeMenus>>>;
+
+/// Menu label for the action the Pin item will perform next.
+fn pin_menu_label(pinned: bool) -> &'static str {
+    if pinned {
+        "Unpin"
+    } else {
+        "Pin"
+    }
+}
+
+/// Keep native Pin/Unpin labels and the webview in step with the pinned state.
+fn sync_pin_ui(app: &AppHandle, menus: &MenuHandle, pinned: bool) {
+    let label = pin_menu_label(pinned);
+    if let Some(m) = menus.lock().as_ref() {
+        let _ = m.pin_tray.set_text(label);
+        let _ = m.pin_app.set_text(label);
+    }
+    let _ = app.emit("pinned-changed", pinned);
+}
 
 fn sync_visibility_ui(app: &AppHandle, menus: &MenuHandle, concealed: bool) {
     let label = if concealed {
@@ -85,8 +107,8 @@ fn sync_visibility_ui(app: &AppHandle, menus: &MenuHandle, concealed: bool) {
         "Hide note"
     };
     if let Some(m) = menus.lock().as_ref() {
-        let _ = m.tray.set_text(label);
-        let _ = m.app.set_text(label);
+        let _ = m.visibility_tray.set_text(label);
+        let _ = m.visibility_app.set_text(label);
     }
     let _ = app.emit("visibility-changed", !concealed);
     debug_log(format!(
@@ -169,19 +191,39 @@ struct AppInner {
 
 type SharedState = Arc<Mutex<AppInner>>;
 
+/// Desktop layout in the same units as the window pose and mouse samples.
+///
+/// macOS: tao reports each monitor as *its own* points × *its own* backing scale, while
+/// window positions and our mouse samples are points × the *window's* scale. With mixed
+/// scales (Retina laptop + 1× externals) those spaces disagree — monitors overlap or leave
+/// gaps, so anchor targets land off-screen and clamping pins the note in place. Rebase
+/// every monitor onto the window's scale so all three share one space.
 fn build_layout(window: &WebviewWindow) -> DesktopLayout {
+    #[cfg(target_os = "macos")]
+    let unit = window.scale_factor().unwrap_or(1.0);
     let mut monitors = Vec::new();
     if let Ok(list) = window.available_monitors() {
         for (i, m) in list.iter().enumerate() {
             let pos = m.position();
             let size = m.size();
+            let area = m.work_area();
+            #[cfg(target_os = "macos")]
+            let (k, scale) = (unit / m.scale_factor(), unit);
+            #[cfg(not(target_os = "macos"))]
+            let (k, scale) = (1.0, m.scale_factor());
             monitors.push(MonitorInfo {
                 id: format!("m{i}"),
-                x: pos.x as f64,
-                y: pos.y as f64,
-                w: size.width as f64,
-                h: size.height as f64,
-                scale: m.scale_factor(),
+                x: pos.x as f64 * k,
+                y: pos.y as f64 * k,
+                w: size.width as f64 * k,
+                h: size.height as f64 * k,
+                scale,
+                work: Some((
+                    area.position.x as f64 * k,
+                    area.position.y as f64 * k,
+                    area.size.width as f64 * k,
+                    area.size.height as f64 * k,
+                )),
             });
         }
     }
@@ -193,6 +235,7 @@ fn build_layout(window: &WebviewWindow) -> DesktopLayout {
             w: 1920.0,
             h: 1080.0,
             scale: 1.0,
+            work: None,
         });
     }
     DesktopLayout { monitors }
@@ -330,7 +373,34 @@ fn show_main_window(app: &AppHandle, state: &SharedState, menus: &MenuHandle) {
     }
 }
 
+/// Copy the main window's real bounds into the controller (and disk).
+/// The mouse loop normally keeps the pose current, but it is idle without Accessibility
+/// and can lag a manual move/resize — show would then restore a stale pose.
+fn capture_main_bounds(app: &AppHandle, state: &SharedState) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    // Window APIs outside the state lock (see the mouse loop).
+    let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) else {
+        return;
+    };
+    if size.width == 0 || size.height == 0 {
+        return;
+    }
+    let mut inner = state.lock();
+    inner.controller.sync_outer_pose(
+        pos.x as f64,
+        pos.y as f64,
+        size.width as f64,
+        size.height as f64,
+    );
+    persist_from_controller(&mut inner);
+}
+
 fn hide_main_window(app: &AppHandle, state: &SharedState, menus: &MenuHandle) {
+    if !state.lock().main_concealed {
+        capture_main_bounds(app, state);
+    }
     state.lock().main_concealed = true;
     sync_visibility_ui(app, menus, true);
     debug_log("hide_main_window");
@@ -406,19 +476,68 @@ fn tray_reveal(app: &AppHandle, state: &SharedState, menus: &MenuHandle) {
     }
 }
 
+/// Gap from the work-area corner after a reset, in logical px.
+const RESET_MARGIN: f64 = 80.0;
+/// Mirrors `minWidth` / `minHeight` in tauri.conf.json, in logical px.
+const MIN_NOTE_W: f64 = 180.0;
+const MIN_NOTE_H: f64 = 120.0;
+
+/// Where "Reset position" puts the note: `RESET_MARGIN` from the top-left of the work
+/// area (screen minus menu bar / Dock / taskbar). If the note would not fit there, it is
+/// resized to half the work area. All values in physical px; `work` is (x, y, w, h).
+fn reset_rect(work: (f64, f64, f64, f64), scale: f64, size: (f64, f64)) -> (f64, f64, f64, f64) {
+    let (wx, wy, ww, wh) = work;
+    let margin = RESET_MARGIN * scale;
+    let (mut w, mut h) = size;
+    if w > ww - 2.0 * margin || h > wh - 2.0 * margin {
+        w = (ww * 0.5).max(MIN_NOTE_W * scale);
+        h = (wh * 0.5).max(MIN_NOTE_H * scale);
+    }
+    // Small screens: keep the margin only where there is room for it.
+    let x = wx + margin.min((ww - w).max(0.0));
+    let y = wy + margin.min((wh - h).max(0.0));
+    (x.round(), y.round(), w.round(), h.round())
+}
+
 fn reset_position(app: &AppHandle, state: &SharedState) {
-    if let Some(window) = app.get_webview_window("main") {
-        let layout = build_layout(&window);
-        let mut inner = state.lock();
-        inner.controller.set_layout(layout);
-        let mut pose = inner.controller.pose;
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    // The screen the note is on (closest one if it drifted off-screen), else the primary.
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten());
+    let layout = build_layout(&window);
+    let mut inner = state.lock();
+    inner.controller.set_layout(layout);
+    let mut pose = inner.controller.pose;
+    if let Some(m) = monitor {
+        let area = m.work_area();
+        let work = (
+            area.position.x as f64,
+            area.position.y as f64,
+            area.size.width as f64,
+            area.size.height as f64,
+        );
+        let (x, y, w, h) = reset_rect(work, m.scale_factor(), (pose.w, pose.h));
+        pose.x = x;
+        pose.y = y;
+        pose.w = w;
+        pose.h = h;
+    } else {
         pose.x = 80.0;
         pose.y = 80.0;
-        pose = interaction_core::clamp_pose_to_layout(&pose, &inner.controller.layout);
-        inner.controller.pose = pose;
-        apply_pose(&window, &pose);
-        persist_from_controller(&mut inner);
     }
+    pose = interaction_core::clamp_pose_to_layout(&pose, &inner.controller.layout);
+    debug_log(format!(
+        "reset position → {}x{} at ({}, {})",
+        pose.w, pose.h, pose.x, pose.y
+    ));
+    inner.controller.pose = pose;
+    apply_pose(&window, &pose);
+    persist_from_controller(&mut inner);
 }
 
 #[tauri::command]
@@ -722,7 +841,12 @@ fn toggle_window_visibility(
 }
 
 #[tauri::command]
-fn set_pinned(pinned: bool, state: tauri::State<'_, SharedState>, app: AppHandle) -> bool {
+fn set_pinned(
+    pinned: bool,
+    state: tauri::State<'_, SharedState>,
+    menus: tauri::State<'_, MenuHandle>,
+    app: AppHandle,
+) -> bool {
     debug_log(format!("set_pinned({pinned}) enter"));
     let started = std::time::Instant::now();
     let snapshot = {
@@ -741,7 +865,7 @@ fn set_pinned(pinned: bool, state: tauri::State<'_, SharedState>, app: AppHandle
         started.elapsed().as_millis()
     ));
     persist_snapshot_async(snapshot);
-    let _ = app.emit("pinned-changed", pinned);
+    sync_pin_ui(&app, &menus, pinned);
     debug_log("set_pinned done");
     pinned
 }
@@ -815,6 +939,9 @@ fn open_accessibility_settings() {
 
 #[tauri::command]
 fn quit_app(app: AppHandle, state: tauri::State<'_, SharedState>) {
+    if !state.lock().main_concealed {
+        capture_main_bounds(&app, &state);
+    }
     {
         let mut inner = state.lock();
         persist_from_controller_blocking(&mut inner);
@@ -1181,7 +1308,8 @@ pub fn run() {
                 }
             });
 
-            let pin_i = MenuItem::with_id(app, "pin", "Pin", true, None::<&str>)?;
+            let pin_label = pin_menu_label(shared_for_setup.lock().controller.pose.pinned);
+            let pin_i = MenuItem::with_id(app, "pin", pin_label, true, None::<&str>)?;
             let visibility_i =
                 MenuItem::with_id(app, "visibility", "Hide note", true, None::<&str>)?;
             let settings_i = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
@@ -1208,7 +1336,7 @@ pub fn run() {
                 MenuItem::with_id(app, "app-about", "About Shy notes", true, None::<&str>)?;
             let app_visibility =
                 MenuItem::with_id(app, "app-visibility", "Hide note", true, None::<&str>)?;
-            let app_pin = MenuItem::with_id(app, "app-pin", "Pin", true, None::<&str>)?;
+            let app_pin = MenuItem::with_id(app, "app-pin", pin_label, true, None::<&str>)?;
             let app_reset =
                 MenuItem::with_id(app, "app-reset", "Reset position", true, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
@@ -1256,9 +1384,11 @@ pub fn run() {
             let app_menu = Menu::with_items(app, &[&app_submenu, &edit_menu])?;
             app.set_menu(app_menu)?;
 
-            *menus_for_setup.lock() = Some(VisibilityMenus {
-                tray: visibility_i,
-                app: app_visibility,
+            *menus_for_setup.lock() = Some(NativeMenus {
+                visibility_tray: visibility_i,
+                visibility_app: app_visibility,
+                pin_tray: pin_i,
+                pin_app: app_pin,
             });
 
             let state_menu = shared_for_setup.clone();
@@ -1276,7 +1406,7 @@ pub fn run() {
                         (next, inner.snapshot.clone())
                     };
                     persist_snapshot_async(snapshot);
-                    let _ = handle_menu.emit("pinned-changed", pinned);
+                    sync_pin_ui(&handle_menu, &menus_menu, pinned);
                 }
                 "visibility" | "app-visibility" => {
                     toggle_visibility(&handle_menu, &state_menu, &menus_menu);
@@ -1289,6 +1419,9 @@ pub fn run() {
                 }
                 "reset" | "app-reset" => reset_position(&handle_menu, &state_menu),
                 "quit" => {
+                    if !state_menu.lock().main_concealed {
+                        capture_main_bounds(&handle_menu, &state_menu);
+                    }
                     {
                         let mut inner = state_menu.lock();
                         persist_from_controller_blocking(&mut inner);
@@ -1298,11 +1431,13 @@ pub fn run() {
                 _ => {}
             });
 
-            let on_menu_tray = on_menu.clone();
-            let tray_icon = app
-                .default_window_icon()
-                .cloned()
-                .ok_or_else(|| "missing default window icon".to_string())?;
+            // macOS: monochrome template, tinted by the system for light/dark menu bars.
+            // Elsewhere: the colour logo cropped to its tile (no padding, reads at 16px).
+            #[cfg(target_os = "macos")]
+            let (tray_icon, tray_is_template) =
+                (tauri::include_image!("icons/tray-template.png"), true);
+            #[cfg(not(target_os = "macos"))]
+            let (tray_icon, tray_is_template) = (tauri::include_image!("icons/tray.png"), false);
             let state_tray = shared_for_setup.clone();
             let menus_tray = menus_for_setup.clone();
             #[cfg(target_os = "macos")]
@@ -1312,13 +1447,12 @@ pub fn run() {
                 .menu(&tray_menu)
                 .tooltip("Shy notes")
                 .icon(tray_icon)
-                .icon_as_template(false)
+                .icon_as_template(tray_is_template)
                 // Left = toggle note visibility; right = context menu.
                 .show_menu_on_left_click(false)
-                .on_menu_event(move |app, event| {
-                    debug_log(format!("tray menu {}", event.id.as_ref()));
-                    on_menu_tray(app, event.id.as_ref());
-                })
+                // No `.on_menu_event` here: Tauri registers the tray's menu handler as a
+                // *global* menu listener, same list as `app.on_menu_event` below. Having
+                // both ran every item twice — Pin toggled on then straight back off.
                 .on_tray_icon_event(move |tray, event| {
                     match event {
                         // Handle Down: on macOS, activation must run inside the user-gesture
@@ -1364,7 +1498,9 @@ pub fn run() {
             let _tray = tray;
 
             let on_menu_bar = on_menu.clone();
+            // Receives both app-menu and tray-menu clicks.
             app.on_menu_event(move |app, event| {
+                debug_log(format!("menu {}", event.id.as_ref()));
                 on_menu_bar(app, event.id.as_ref());
             });
 
@@ -1391,6 +1527,7 @@ pub fn run() {
                 let mut mouse = MouseTracker::new();
                 let mut tick: u64 = 0;
                 let mut cached_layout: Option<DesktopLayout> = None;
+                let mut cached_layout_unit = 0.0_f64;
                 let mut last_layout_at = std::time::Instant::now()
                     .checked_sub(Duration::from_secs(10))
                     .unwrap_or_else(std::time::Instant::now);
@@ -1530,8 +1667,18 @@ pub fn run() {
                     // Window APIs must stay outside the state lock. Holding the mutex
                     // while calling into AppKit/Win32 deadlocks when a UI command waits
                     // on the same lock (pin, settings, save).
-                    if cached_layout.is_none() || last_layout_at.elapsed() >= Duration::from_secs(2)
+                    // macOS layout units follow the window's backing scale: rebuild at once
+                    // when an anchor jump lands the note on a screen with another scale.
+                    let layout_unit = window.scale_factor().unwrap_or(1.0);
+                    if cached_layout.is_none()
+                        || last_layout_at.elapsed() >= Duration::from_secs(2)
+                        || layout_unit != cached_layout_unit
                     {
+                        if layout_unit != cached_layout_unit {
+                            // Pose cached in the old units would be clamped against the new layout.
+                            cached_outer = None;
+                        }
+                        cached_layout_unit = layout_unit;
                         cached_layout = Some(build_layout(&window));
                         last_layout_at = std::time::Instant::now();
                     }
@@ -1616,6 +1763,12 @@ pub fn run() {
             match event {
                 RunEvent::ExitRequested { .. } | RunEvent::Exit => {
                     if let Some(state) = app_handle.try_state::<SharedState>() {
+                        // App-menu "Quit" (Cmd+Q) lands here with the window still alive.
+                        if matches!(event, RunEvent::ExitRequested { .. })
+                            && !state.lock().main_concealed
+                        {
+                            capture_main_bounds(app_handle, &state);
+                        }
                         let mut inner = state.lock();
                         persist_from_controller_blocking(&mut inner);
                     }
@@ -1634,4 +1787,35 @@ pub fn run() {
                 _ => {}
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reset_rect;
+
+    const WORK: (f64, f64, f64, f64) = (0.0, 50.0, 2000.0, 1200.0);
+
+    #[test]
+    fn reset_keeps_size_that_fits() {
+        assert_eq!(reset_rect(WORK, 1.0, (320.0, 280.0)), (80.0, 130.0, 320.0, 280.0));
+    }
+
+    #[test]
+    fn reset_halves_oversized_note() {
+        assert_eq!(reset_rect(WORK, 1.0, (2500.0, 400.0)), (80.0, 130.0, 1000.0, 600.0));
+        assert_eq!(reset_rect(WORK, 1.0, (400.0, 1150.0)), (80.0, 130.0, 1000.0, 600.0));
+    }
+
+    #[test]
+    fn reset_uses_second_monitor_origin_and_scale() {
+        let work = (-1440.0, 0.0, 2880.0, 1800.0);
+        assert_eq!(reset_rect(work, 2.0, (640.0, 560.0)), (-1280.0, 160.0, 640.0, 560.0));
+    }
+
+    #[test]
+    fn reset_respects_min_size_on_tiny_screen() {
+        let (x, y, w, h) = reset_rect((0.0, 0.0, 300.0, 200.0), 1.0, (1000.0, 1000.0));
+        assert_eq!((w, h), (180.0, 120.0));
+        assert_eq!((x, y), (80.0, 80.0));
+    }
 }

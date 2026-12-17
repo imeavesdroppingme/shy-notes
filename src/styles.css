@@ -65,9 +65,18 @@ body {
 
 .chrome-title {
   display: flex;
-  flex-direction: column;
+  align-items: center;
   min-width: 0;
-  gap: 0.05rem;
+  gap: 0.35rem;
+}
+
+.brand-icon {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  user-select: none;
+  -webkit-user-drag: none;
 }
 
 .chrome-actions {
@@ -113,6 +122,27 @@ body {
   cursor: pointer;
 }
 
+.app-menu button {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.app-menu button svg {
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: 0.75;
+}
+
+.app-menu button[data-on="true"] .when-off,
+.app-menu button:not([data-on="true"]) .when-on {
+  display: none;
+}
+
 .app-menu button:hover,
 .app-menu button:focus-visible {
   background: color-mix(in srgb, var(--accent) 16%, transparent);
@@ -123,13 +153,6 @@ body {
   border: none;
   border-top: 1px solid var(--line);
   margin: 0.2rem 0.25rem;
-}
-
-.brand {
-  font-size: 0.75rem;
-  letter-spacing: 0.04em;
-  color: var(--muted);
-  font-weight: 600;
 }
 
 .note-title {

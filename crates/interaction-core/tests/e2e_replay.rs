@@ -17,6 +17,7 @@ fn single_monitor() -> DesktopLayout {
             w: 1920.0,
             h: 1080.0,
             scale: 1.0,
+            work: None,
         }],
     }
 }
@@ -31,6 +32,7 @@ fn dual_monitor() -> DesktopLayout {
                 w: 1920.0,
                 h: 1080.0,
                 scale: 1.0,
+                work: None,
             },
             MonitorInfo {
                 id: "right".into(),
@@ -39,6 +41,7 @@ fn dual_monitor() -> DesktopLayout {
                 w: 1920.0,
                 h: 1080.0,
                 scale: 1.0,
+                work: None,
             },
         ],
     }

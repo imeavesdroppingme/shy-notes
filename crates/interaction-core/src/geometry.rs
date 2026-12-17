@@ -1,6 +1,6 @@
 //! Geometry helpers for capture and repulsion.
 
-use crate::types::{DesktopLayout, WidgetPose};
+use crate::types::{DesktopLayout, MonitorInfo, WidgetPose};
 
 pub fn capture_center(pose: &WidgetPose) -> (f64, f64) {
     pose.center()
@@ -134,6 +134,7 @@ pub fn soft_away_from_point(
 ///
 /// `max_step` is the **peak** displacement per tick (closest approach). Force
 /// scales down as distance grows toward `influence_outer`.
+#[allow(clippy::too_many_arguments)] // flat scalar coords, like `aims_at_capture`
 pub fn repulsion_delta(
     pose: &WidgetPose,
     mx: f64,
@@ -232,6 +233,7 @@ pub fn swap_along_repulsion_ring(
 
 /// After a flee step, relocate along the repulsion ring if trapped in a corner
 /// or if the requested push was almost entirely blocked by screen edges.
+#[allow(clippy::too_many_arguments)] // flat scalar coords, like `aims_at_capture`
 pub fn resolve_flee_pose(
     before: &WidgetPose,
     proposed: &WidgetPose,
@@ -265,6 +267,87 @@ pub fn resolve_flee_pose(
         return swapped;
     }
     *proposed
+}
+
+/// Two monitors are side by side when they share a stretch of edge (corner-only contact
+/// does not count). `tol` absorbs rounding from unit conversion.
+fn monitors_adjacent(a: &MonitorInfo, b: &MonitorInfo, tol: f64) -> bool {
+    let overlap = |a0: f64, a1: f64, b0: f64, b1: f64| a1.min(b1) - a0.max(b0) > tol;
+    let touch = |e1: f64, e2: f64| (e1 - e2).abs() <= tol;
+    let (ar, ab, br, bb) = (a.x + a.w, a.y + a.h, b.x + b.w, b.y + b.h);
+    ((touch(ar, b.x) || touch(br, a.x)) && overlap(a.y, ab, b.y, bb))
+        || ((touch(ab, b.y) || touch(bb, a.y)) && overlap(a.x, ar, b.x, br))
+}
+
+/// Anchor-mode flee target. With one monitor: the corner of its usable area farthest from
+/// the pointer (i.e. opposite the pointer's quadrant). With several: among the monitors
+/// beside the pointer's own, the one whose center is farthest from the pointer (no
+/// neighbour → the nearest other monitor), then its farthest corner. `margin` is in
+/// logical px and scaled per monitor.
+pub fn anchor_flee_pose(
+    pose: &WidgetPose,
+    px: f64,
+    py: f64,
+    layout: &DesktopLayout,
+    margin: f64,
+) -> WidgetPose {
+    let dist_to = |(x, y): (f64, f64)| (x - px).hypot(y - py);
+    let pointer_monitor = layout
+        .monitors
+        .iter()
+        .position(|m| m.contains_point(px, py))
+        .or_else(|| {
+            // Pointer in a gap between monitors: treat the nearest one as its own.
+            (0..layout.monitors.len()).min_by(|&a, &b| {
+                dist_to(layout.monitors[a].center()).total_cmp(&dist_to(layout.monitors[b].center()))
+            })
+        });
+    let target = match pointer_monitor {
+        _ if layout.monitors.len() == 1 => layout.monitors.first(),
+        None => None,
+        Some(own) => {
+            let home = &layout.monitors[own];
+            let others = || {
+                layout
+                    .monitors
+                    .iter()
+                    .enumerate()
+                    .filter(move |(i, _)| *i != own)
+                    .map(|(_, m)| m)
+            };
+            others()
+                .filter(|m| monitors_adjacent(home, m, 4.0))
+                .max_by(|a, b| dist_to(a.center()).total_cmp(&dist_to(b.center())))
+                .or_else(|| {
+                    others().min_by(|a, b| dist_to(a.center()).total_cmp(&dist_to(b.center())))
+                })
+        }
+    };
+    let Some(m) = target else {
+        return *pose;
+    };
+
+    let (wx, wy, ww, wh) = m.work_rect();
+    let gap = margin * m.scale;
+    // Keep the margin only where the note leaves room for it.
+    let left = wx + gap.min((ww - pose.w).max(0.0) * 0.5);
+    let top = wy + gap.min((wh - pose.h).max(0.0) * 0.5);
+    let right = (wx + ww - pose.w - gap).max(left);
+    let bottom = (wy + wh - pose.h - gap).max(top);
+    let corners = [(left, top), (right, top), (left, bottom), (right, bottom)];
+    let (x, y) = corners
+        .into_iter()
+        .max_by(|a, b| {
+            let ca = (a.0 + pose.w * 0.5, a.1 + pose.h * 0.5);
+            let cb = (b.0 + pose.w * 0.5, b.1 + pose.h * 0.5);
+            dist_to(ca).total_cmp(&dist_to(cb))
+        })
+        .unwrap_or((pose.x, pose.y));
+    WidgetPose {
+        x: x.round(),
+        y: y.round(),
+        ..*pose
+    }
 }
 
 /// Clamp pose so it lies entirely inside at least one monitor (prefer current, else nearest).
@@ -320,6 +403,7 @@ mod tests {
                 w: 1000.0,
                 h: 800.0,
                 scale: 1.0,
+                work: None,
             }],
         };
         let pose = WidgetPose {
@@ -353,6 +437,7 @@ mod tests {
                 w: 1920.0,
                 h: 1080.0,
                 scale: 1.0,
+                work: None,
             }],
         };
         let cornered = WidgetPose {
@@ -387,5 +472,70 @@ mod tests {
             (cx - mx).hypot(cy - my) > 120.0,
             "swap should keep clear distance from the pointer"
         );
+    }
+
+    fn mon(id: &str, x: f64, y: f64, w: f64, h: f64) -> MonitorInfo {
+        MonitorInfo { id: id.into(), x, y, w, h, scale: 1.0, work: None }
+    }
+
+    fn note(x: f64, y: f64) -> WidgetPose {
+        WidgetPose { x, y, w: 200.0, h: 100.0, pinned: false }
+    }
+
+    #[test]
+    fn anchor_single_monitor_picks_corner_opposite_pointer_quadrant() {
+        let layout = DesktopLayout { monitors: vec![mon("m", 0.0, 0.0, 1000.0, 800.0)] };
+        // Pointer bottom-left quadrant → top-right corner.
+        let p = anchor_flee_pose(&note(100.0, 600.0), 150.0, 650.0, &layout, 10.0);
+        assert_eq!((p.x, p.y), (1000.0 - 200.0 - 10.0, 10.0));
+        // Pointer top-right quadrant → bottom-left corner.
+        let p = anchor_flee_pose(&note(700.0, 50.0), 900.0, 100.0, &layout, 10.0);
+        assert_eq!((p.x, p.y), (10.0, 800.0 - 100.0 - 10.0));
+    }
+
+    #[test]
+    fn anchor_uses_work_area() {
+        let mut m = mon("m", 0.0, 0.0, 1000.0, 800.0);
+        m.work = Some((0.0, 30.0, 1000.0, 700.0)); // menu bar on top, Dock at the bottom
+        let layout = DesktopLayout { monitors: vec![m] };
+        let p = anchor_flee_pose(&note(700.0, 600.0), 900.0, 750.0, &layout, 0.0);
+        assert_eq!((p.x, p.y), (0.0, 30.0));
+    }
+
+    #[test]
+    fn anchor_multi_monitor_moves_to_farthest_other_screen() {
+        let layout = DesktopLayout {
+            monitors: vec![
+                mon("left", -1000.0, 0.0, 1000.0, 800.0),
+                mon("main", 0.0, 0.0, 1000.0, 800.0),
+                mon("right", 1000.0, 0.0, 1000.0, 800.0),
+            ],
+        };
+        // Pointer on the left screen → only neighbour is main; its far (right) side.
+        let p = anchor_flee_pose(&note(-500.0, 300.0), -600.0, 350.0, &layout, 0.0);
+        assert!((0.0..1000.0).contains(&p.x), "should land on main, got {p:?}");
+        assert_eq!(p.x, 1000.0 - 200.0);
+        // Pointer on main, left half → both side screens are neighbours; the right is farther.
+        let p = anchor_flee_pose(&note(200.0, 300.0), 300.0, 350.0, &layout, 0.0);
+        assert_eq!(p.x, 2000.0 - 200.0);
+        // Two screens, pointer on main → the other one, even if the note sits on main.
+        let two = DesktopLayout { monitors: layout.monitors[1..].to_vec() };
+        let p = anchor_flee_pose(&note(800.0, 300.0), 700.0, 350.0, &two, 0.0);
+        assert!(p.x >= 1000.0, "should leave the pointer's monitor, got {p:?}");
+    }
+
+    #[test]
+    fn anchor_skips_corner_only_contact_and_falls_back_to_nearest() {
+        // "diag" touches main only at a corner; "far" is detached.
+        let layout = DesktopLayout {
+            monitors: vec![
+                mon("main", 0.0, 0.0, 1000.0, 800.0),
+                mon("diag", 1000.0, 800.0, 1000.0, 800.0),
+                mon("far", 3000.0, 0.0, 1000.0, 800.0),
+            ],
+        };
+        // No neighbour → nearest other monitor (diag), not the farthest (far).
+        let p = anchor_flee_pose(&note(200.0, 300.0), 300.0, 350.0, &layout, 0.0);
+        assert!(p.x >= 1000.0 && p.x < 2000.0 && p.y >= 800.0, "got {p:?}");
     }
 }

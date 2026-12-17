@@ -1,6 +1,6 @@
 //! Local persistence for notes, pose, prefs, and metadata.
 
-use interaction_core::{InteractionParams, WidgetPose};
+use interaction_core::{EvasionMode, InteractionParams, WidgetPose};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -187,6 +187,9 @@ impl NoteRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserPrefs {
+    /// "repel" (continuous push) or "anchors" (jump to corners / other monitor).
+    #[serde(default = "default_evasion_mode")]
+    pub evasion_mode: String,
     pub repulsion_strength: f64,
     /// Influence / repulsion range in pixels (UI: "repulsion diameter").
     pub influence_radius: f64,
@@ -202,6 +205,10 @@ pub struct UserPrefs {
     pub tab_size: u8,
 }
 
+fn default_evasion_mode() -> String {
+    "repel".into()
+}
+
 fn default_tab_size() -> u8 {
     4
 }
@@ -210,6 +217,7 @@ impl Default for UserPrefs {
     fn default() -> Self {
         let p = InteractionParams::default();
         Self {
+            evasion_mode: default_evasion_mode(),
             repulsion_strength: p.repulsion_strength,
             influence_radius: p.influence_radius,
             capture_diameter: p.capture_diameter,
@@ -224,7 +232,13 @@ impl Default for UserPrefs {
 
 impl UserPrefs {
     pub fn to_interaction_params(&self) -> InteractionParams {
-        let mut p = InteractionParams::default();
+        let mut p = InteractionParams {
+            evasion_mode: match self.evasion_mode.as_str() {
+                "anchors" => EvasionMode::Anchors,
+                _ => EvasionMode::Repel,
+            },
+            ..InteractionParams::default()
+        };
         // Slider value is the peak force scale (1.0 ≈ gentle, 5.0 ≈ strong).
         p.repulsion_strength = self.repulsion_strength.clamp(0.2, 6.0);
         // Peak per-tick jump in px at closest approach (before distance falloff).

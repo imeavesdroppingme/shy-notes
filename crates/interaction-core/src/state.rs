@@ -1,13 +1,18 @@
 //! Explicit interaction state machine.
 
 use crate::geometry::{
-    aims_at_capture, capture_center, capture_miss_factor, clamp_pose_to_layout, point_in_circle,
+    aims_at_capture, anchor_flee_pose, capture_center, capture_miss_factor, clamp_pose_to_layout, point_in_circle,
     repulsion_delta, resolve_flee_pose,
 };
-use crate::params::InteractionParams;
+use crate::params::{EvasionMode, InteractionParams};
 use crate::types::{
     DesktopLayout, InteractionCommand, MouseSample, VisualHints, WidgetPose,
 };
+
+/// Anchor mode: gap from the usable-area edge, in logical px.
+const ANCHOR_MARGIN: f64 = 24.0;
+/// Anchor mode: minimum time between jumps.
+const ANCHOR_COOLDOWN_MS: u64 = 400;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InteractionState {
@@ -40,6 +45,8 @@ pub struct InteractionController {
     miss_aim_ticks: u32,
     /// After a corner/edge ring swap, suppress further swaps until this time (ms).
     corner_swap_cooldown_until_ms: u64,
+    /// Anchor mode: no new jump until this time (ms), so one approach = one jump.
+    anchor_cooldown_until_ms: u64,
 }
 
 impl InteractionController {
@@ -64,6 +71,7 @@ impl InteractionController {
             outside_capture_ticks: 0,
             miss_aim_ticks: 0,
             corner_swap_cooldown_until_ms: 0,
+            anchor_cooldown_until_ms: 0,
         }
     }
 
@@ -147,6 +155,39 @@ impl InteractionController {
         let edge = (dist_center - capture_r).max(0.0);
         let span = (outer - capture_r).max(1.0);
         (1.0 - (edge / span) as f32).clamp(0.0, 1.0)
+    }
+
+    /// Anchor mode: jump once the pointer is within half the influence range (the
+    /// Settings slider is a diameter) of the note's edge, instead of drifting away.
+    fn flee_to_anchor(
+        &mut self,
+        cmds: &mut Vec<InteractionCommand>,
+        sample: MouseSample,
+        dist_center: f64,
+    ) {
+        let trigger = self.params.influence_radius * 0.5 + self.pose.w.max(self.pose.h) * 0.5;
+        if dist_center > trigger || sample.t_ms < self.anchor_cooldown_until_ms {
+            return;
+        }
+        let next = anchor_flee_pose(
+            &self.pose,
+            sample.x_phys,
+            sample.y_phys,
+            &self.layout,
+            ANCHOR_MARGIN,
+        );
+        if (next.x - self.pose.x).abs() < 1.0 && (next.y - self.pose.y).abs() < 1.0 {
+            return;
+        }
+        self.pose.x = next.x;
+        self.pose.y = next.y;
+        self.target_x = next.x;
+        self.target_y = next.y;
+        self.anchor_cooldown_until_ms = sample.t_ms.saturating_add(ANCHOR_COOLDOWN_MS);
+        cmds.push(InteractionCommand::SetPose {
+            x: self.pose.x,
+            y: self.pose.y,
+        });
     }
 
     /// Drive one tick from a mouse sample. Returns commands for the native adapter.
@@ -331,6 +372,12 @@ impl InteractionController {
             return cmds;
         }
 
+        if self.params.evasion_mode == EvasionMode::Anchors {
+            self.flee_to_anchor(&mut cmds, sample, dist_center);
+            self.last_mouse = Some(sample);
+            return cmds;
+        }
+
         // Mild miss boost — peak force still comes from prefs max_step × falloff.
         let boost = 1.0 + miss * 0.35;
         let capture_r = self.params.capture_diameter * 0.5;
@@ -417,6 +464,7 @@ mod tests {
                 w: 1920.0,
                 h: 1080.0,
                 scale: 1.0,
+                work: None,
             }],
         }
     }
@@ -618,4 +666,45 @@ mod tests {
         assert!(cmds.is_empty());
         assert_eq!(c.state, InteractionState::Dragging);
     }
+
+    fn anchor_params() -> InteractionParams {
+        InteractionParams {
+            evasion_mode: EvasionMode::Anchors,
+            ..InteractionParams::default()
+        }
+    }
+
+    #[test]
+    fn anchor_mode_jumps_to_opposite_corner_once() {
+        // Note near the top-left; pointer just above-left of it, not aiming at capture.
+        let pose = WidgetPose {
+            x: 300.0,
+            y: 200.0,
+            w: 200.0,
+            h: 200.0,
+            pinned: false,
+        };
+        let mut c = InteractionController::new(pose, layout(), anchor_params());
+        c.on_mouse(MouseSample { t_ms: 0, x_phys: 250.0, y_phys: 150.0 });
+        let cmds = c.on_mouse(MouseSample { t_ms: 16, x_phys: 250.05, y_phys: 150.0 });
+        assert!(cmds.iter().any(|c| matches!(c, InteractionCommand::SetPose { .. })));
+        // Bottom-right corner, 24px margin.
+        assert_eq!((c.pose.x, c.pose.y), (1920.0 - 200.0 - 24.0, 1080.0 - 200.0 - 24.0));
+
+        // Pointer far from the new spot: no further jump.
+        let cmds = c.on_mouse(MouseSample { t_ms: 32, x_phys: 250.1, y_phys: 150.0 });
+        assert!(!cmds.iter().any(|c| matches!(c, InteractionCommand::SetPose { .. })));
+    }
+
+    #[test]
+    fn anchor_mode_ignores_pointer_outside_trigger_range() {
+        let mut c = InteractionController::new(pose_center(), layout(), anchor_params());
+        // 700px from center: inside the repel influence (1000px), outside the anchor
+        // trigger (900 / 2 + 100 = 550px).
+        c.on_mouse(MouseSample { t_ms: 0, x_phys: 260.0, y_phys: 540.0 });
+        let cmds = c.on_mouse(MouseSample { t_ms: 16, x_phys: 260.05, y_phys: 540.0 });
+        assert!(!cmds.iter().any(|c| matches!(c, InteractionCommand::SetPose { .. })));
+        assert_eq!(c.pose.x, pose_center().x);
+    }
 }
+

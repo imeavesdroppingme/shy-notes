@@ -10,7 +10,10 @@ type NoteMeta = {
   font_size: number;
 };
 
+type EvasionMode = "repel" | "anchors";
+
 type UserPrefs = {
+  evasion_mode?: EvasionMode;
   repulsion_strength: number;
   influence_radius: number;
   capture_diameter: number;
@@ -177,12 +180,20 @@ async function init() {
   const capture = bindRange("capture-diameter", "capture-diameter-out", (v) => `${Math.round(v)} px`);
   const fontSize = bindRange("note-font-size", "note-font-size-out", (v) => `${Math.round(v)} px`);
   const glow = $("show-glow") as HTMLInputElement;
+  const evasionMode = $("evasion-mode") as HTMLSelectElement;
+  // Strength only drives the continuous push; jumps ignore it.
+  const syncEvasionMode = () => {
+    $("repulsion-strength-row").classList.toggle("hidden", evasionMode.value === "anchors");
+  };
+  evasionMode.addEventListener("change", syncEvasionMode);
   const lines = $("show-line-numbers") as HTMLInputElement;
   const mono = $("use-monospace") as HTMLInputElement;
   const openAtStartup = $("open-at-startup") as HTMLInputElement;
   const tabSize = bindRange("tab-size", "tab-size-out", (v) => `${Math.round(v)} spaces`);
   const title = $("note-title") as HTMLInputElement;
 
+  evasionMode.value = prefs.evasion_mode === "anchors" ? "anchors" : "repel";
+  syncEvasionMode();
   strength.value = String(prefs.repulsion_strength);
   influence.value = String(prefs.influence_radius);
   capture.value = String(prefs.capture_diameter);
@@ -226,6 +237,7 @@ async function init() {
     btn.disabled = true;
     try {
       const nextPrefs: UserPrefs = {
+        evasion_mode: evasionMode.value === "anchors" ? "anchors" : "repel",
         repulsion_strength: Number(strength.value),
         influence_radius: Number(influence.value),
         capture_diameter: Number(capture.value),

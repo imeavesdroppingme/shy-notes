@@ -98,6 +98,16 @@ function setPinnedUi(value: boolean) {
   const btn = pinBtn();
   btn.setAttribute("aria-pressed", value ? "true" : "false");
   btn.title = value ? "Unpin" : "Pin";
+  setMenuToggle("pin-menu-item", value, value ? "Unpin" : "Pin");
+}
+
+/** Hamburger-menu toggle item: swap its icon (`data-on`) and label to the next action. */
+function setMenuToggle(id: string, on: boolean, label: string) {
+  const item = document.getElementById(id);
+  if (!item) return;
+  item.dataset.on = on ? "true" : "false";
+  const text = item.querySelector("span");
+  if (text) text.textContent = label;
 }
 
 async function togglePinned() {
@@ -1097,8 +1107,7 @@ async function init() {
 
   await listen<boolean>("visibility-changed", (ev) => {
     const visible = !!ev.payload;
-    const item = document.getElementById("visibility-menu-item");
-    if (item) item.textContent = visible ? "Hide" : "Show";
+    setMenuToggle("visibility-menu-item", visible, visible ? "Hide" : "Show");
   });
 
   await listen<{ trusted?: boolean; executable?: string }>("accessibility-needed", (ev) => {

@@ -95,7 +95,8 @@ input[type="range"] {
 }
 
 input[type="text"],
-input[type="color"] {
+input[type="color"],
+select {
   border: 1px solid var(--line);
   border-radius: 4px;
   background: var(--bg);

@@ -1,7 +1,7 @@
 {
   "name": "shy-notes",
   "private": true,
-  "version": "0.1.9",
+  "version": "0.1.10",
   "type": "module",
   "packageManager": "pnpm@12.5.1",
   "scripts": {
@@ -9,7 +9,7 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "ci": "bash scripts/ci-local.sh"
+    "check": "bash scripts/ci-local.sh"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

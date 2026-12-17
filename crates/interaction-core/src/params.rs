@@ -1,7 +1,18 @@
 //! Tunable interaction parameters (centralized).
 
+/// How the note gets away from a cursor that is not aiming at it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EvasionMode {
+    /// Continuous push away from the pointer, scaled by distance.
+    #[default]
+    Repel,
+    /// Jump to the screen corner farthest from the pointer, or to another monitor.
+    Anchors,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct InteractionParams {
+    pub evasion_mode: EvasionMode,
     pub capture_diameter: f64,
     pub influence_radius: f64,
     pub pre_capture_delay_ms: u64,
@@ -15,6 +26,7 @@ pub struct InteractionParams {
 impl Default for InteractionParams {
     fn default() -> Self {
         Self {
+            evasion_mode: EvasionMode::Repel,
             capture_diameter: 100.0,
             // Large influence so a flee crosses most of the display.
             influence_radius: 900.0,
